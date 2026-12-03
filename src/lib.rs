@@ -4,20 +4,35 @@
 //! Native Shell shows these to Rust only (`pick_save_path`, `reveal_path`);
 //! this module gives them to an app's TSX. The file the user picks in the save
 //! dialog is written here, by native code: the dialog is the user's choice of
-//! where, so no `fs.write` grant is asked for. Desktops only; elsewhere
-//! `available()` is false and the calls reject.
+//! where, so no `fs.write` grant is asked for, as a browser's save picker asks
+//! none. Desktops only; elsewhere `available()` is false and the calls reject
+//! with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use nsh_core::element::{JsHost, JsIn, JsOwned, PropError, TsTypes};
+use nsh_core::element::{JsHost, JsIn, JsKind, JsOwned, PropError, TsTypes, codes, io_code};
 use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
+
+/// The most one save writes: what a page holds in memory while the dialog is open.
+pub const MAX_SAVE: usize = 64 * 1024 * 1024;
+
+/// The dialog could not show (no window, no file chooser portal).
+pub const DIALOG_FAILED: &str = "ERR_NSH_FILE_DIALOG";
+/// The contents are past `MAX_SAVE`.
+pub const TOO_LONG: &str = "ERR_OUT_OF_RANGE";
 
 /// What a save writes: text (as UTF-8) or bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Contents {
     Text(String),
     Bytes(Vec<u8>),
+    /// Bytes past `MAX_SAVE`, left uncopied: their length.
+    TooLong(usize),
 }
 
 impl JsValue for Contents {
@@ -29,6 +44,13 @@ impl JsValue for Contents {
         if let Some(text) = value.as_string() {
             return Ok(Self::Text(text));
         }
+        // Measured before the copy: a buffer far past the limit is refused without one.
+        if value.kind() == JsKind::Object
+            && let Some(len) = value.field("byteLength")?.get().as_number()
+            && len > MAX_SAVE as f64
+        {
+            return Ok(Self::TooLong(len as usize));
+        }
         value
             .as_bytes()
             .map(Self::Bytes)
@@ -39,15 +61,7 @@ impl JsValue for Contents {
         match self {
             Self::Text(text) => text.to_js(host),
             Self::Bytes(bytes) => bytes.to_js(host),
-        }
-    }
-}
-
-impl Contents {
-    fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Text(text) => text.as_bytes(),
-            Self::Bytes(bytes) => bytes,
+            Self::TooLong(len) => (*len as f64).to_js(host),
         }
     }
 }
@@ -76,8 +90,70 @@ pub struct SaveOptions {
     filters: Option<Vec<Filter>>,
 }
 
-fn not_here(what: &str) -> JsError {
+thread_local! {
+    /// What this run saved: `reveal` shows these without asking `fs.read`.
+    static SAVED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+fn unavailable(what: &str) -> JsError {
     JsError::Error(format!("{what}: this platform has no file dialogs"))
+        .with_code(codes::UNAVAILABLE)
+}
+
+fn too_long(len: usize) -> JsError {
+    JsError::Range(format!(
+        "FileDialogs.save: {len} bytes is more than one save writes ({MAX_SAVE})"
+    ))
+    .with_code(TOO_LONG)
+}
+
+/// Writes `bytes` to `path` so that a failure leaves what was there: a file
+/// beside it, flushed, then renamed over it. Where only the picked file may be
+/// written (the macOS sandbox, a Flatpak portal), it is written in place.
+pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let part = folder.join(format!(".{name}.{}-{stamp}.partial", std::process::id()));
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return std::fs::write(path, bytes);
+        }
+        Err(error) => return Err(error),
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    match written.and_then(|()| std::fs::rename(&part, path)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&part);
+            Err(error)
+        }
+    }
+}
+
+/// A failed write as the fs module reports one: its code, path and syscall.
+fn write_failed(path: &Path, error: &io::Error) -> JsError {
+    let failed = JsError::Error(format!(
+        "FileDialogs.save: {} could not be written: {error}",
+        path.display()
+    ))
+    .with("path", path.display().to_string())
+    .with("syscall", "write");
+    match io_code(error) {
+        Some(code) => failed.with_code(code),
+        None => failed,
+    }
 }
 
 /// The system's save dialog and file manager.
@@ -86,26 +162,37 @@ pub struct FileDialogs;
 
 #[module]
 impl FileDialogs {
-    /// Whether this platform shows them: desktops (macOS, Windows, Linux).
+    /// Whether this platform shows them: macOS, Windows and Linux desktops. It
+    /// can be true and a dialog still fail to show (Linux without a file
+    /// chooser portal): `save` then rejects with `ERR_NSH_FILE_DIALOG`.
     pub fn available() -> bool {
         cfg!(any(
             target_os = "macos",
             target_os = "windows",
-            target_os = "linux"
+            all(target_os = "linux", not(target_env = "ohos"))
         ))
     }
 
-    /// Shows the save dialog with `name` suggested, and writes `contents` to
-    /// the file the user picks. The path written; `null` when the user
-    /// cancelled. Rejects when the dialog could not show or the file could
-    /// not be written.
+    /// Shows the save dialog with `name` suggested, and writes `contents` (at
+    /// most 64 MiB) to the file the user picks. The path written; `null` when
+    /// the user cancelled. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`,
+    /// `ERR_OUT_OF_RANGE`, `ERR_NSH_FILE_DIALOG`, or the write's own code
+    /// (`ENOSPC`, `EACCES`, …) with its `path`.
     pub fn save(
         name: String,
         contents: Contents,
         options: Option<SaveOptions>,
     ) -> Result<Later<Option<String>>, JsError> {
         if !Self::available() {
-            return Err(not_here("FileDialogs.save"));
+            return Err(unavailable("FileDialogs.save"));
+        }
+        let bytes = match contents {
+            Contents::Text(text) => text.into_bytes(),
+            Contents::Bytes(bytes) => bytes,
+            Contents::TooLong(len) => return Err(too_long(len)),
+        };
+        if bytes.len() > MAX_SAVE {
+            return Err(too_long(bytes.len()));
         }
         let options = options.unwrap_or_default();
         let mut dialog = SaveDialog::new().file_name(name);
@@ -122,30 +209,50 @@ impl FileDialogs {
             dialog = dialog.filter(FileFilter::new(filter.name, filter.extensions));
         }
         Ok(Later::new(async move {
-            let picked = pick_save_path(dialog)
-                .await
-                .map_err(|error| JsError::Error(format!("FileDialogs.save: {error}")))?;
+            let picked = pick_save_path(dialog).await.map_err(|error| {
+                JsError::Error(format!(
+                    "FileDialogs.save: the save dialog did not show: {error}"
+                ))
+                .with_code(DIALOG_FAILED)
+            })?;
             let Some(path) = picked else {
                 return Ok(None);
             };
-            std::fs::write(&path, contents.as_bytes()).map_err(|error| {
-                JsError::Error(format!(
-                    "FileDialogs.save: {} could not be written: {error}",
-                    path.display()
-                ))
-            })?;
+            // Off the engine's thread: a big file would hold the page still.
+            let target = path.clone();
+            blocking(move || write_file(&target, &bytes))
+                .await
+                .map_err(|error| JsError::Error(format!("FileDialogs.save: {error}")))?
+                .map_err(|error| write_failed(&path, &error))?;
+            SAVED.with(|saved| saved.borrow_mut().insert(path.clone()));
             Ok::<_, JsError>(Some(path.to_string_lossy().into_owned()))
         }))
     }
 
     /// Shows the file or folder at `path` (absolute) selected in the file
-    /// manager: Finder, File Explorer, the desktop's own.
-    pub fn reveal(path: String) -> Result<Later<()>, JsError> {
+    /// manager: Finder, File Explorer, the desktop's own. A path this run saved
+    /// is shown; any other must be one the app may read (`fs.read`), else it
+    /// rejects with `ERR_ACCESS_DENIED`.
+    pub fn reveal(path: String, sys: System) -> Result<Later<()>, JsError> {
         if !Self::available() {
-            return Err(not_here("FileDialogs.reveal"));
+            return Err(unavailable("FileDialogs.reveal"));
+        }
+        let wanted = PathBuf::from(&path);
+        let saved = SAVED.with(|saved| saved.borrow().contains(&wanted));
+        if !saved {
+            let data_dir = sys.data_dir.clone().unwrap_or_default();
+            sys.access
+                .authorize_file_with_paths(&wanted, &data_dir, &sys.paths, false)
+                .map_err(|_| {
+                    JsError::access_denied(
+                        format!("FileDialogs.reveal: {path} may not be read"),
+                        "fs.read",
+                        path.clone(),
+                    )
+                })?;
         }
         Ok(Later::new(async move {
-            reveal_path(PathBuf::from(&path))
+            reveal_path(wanted)
                 .await
                 .map_err(|error| JsError::Error(format!("FileDialogs.reveal: {path}: {error}")))
         }))
@@ -156,4 +263,64 @@ impl FileDialogs {
 #[native_module("nsh-file-dialogs")]
 fn native(registry: &mut Registry) {
     registry.module::<FileDialogs>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-file-dialogs-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn writes_a_new_file_and_leaves_nothing_beside_it() {
+        let dir = folder();
+        let path = dir.join("report.json");
+        write_file(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replaces_a_file_the_user_chose_to_overwrite() {
+        let dir = folder();
+        let path = dir.join("report.json");
+        std::fs::write(&path, b"old").unwrap();
+        write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn leaves_what_was_there_when_the_write_fails() {
+        let dir = folder();
+        // A folder where the file would go: the rename over it fails.
+        let path = dir.join("taken");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"kept").unwrap();
+        assert!(write_file(&path, b"new").is_err());
+        assert_eq!(std::fs::read(path.join("inside")).unwrap(), b"kept");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_write_failure_carries_its_code_and_path() {
+        let error = write_failed(
+            Path::new("/nowhere/report.json"),
+            &io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        let text = format!("{error:?}");
+        assert!(text.contains("EACCES"), "{text}");
+        assert!(text.contains("/nowhere/report.json"), "{text}");
+    }
 }

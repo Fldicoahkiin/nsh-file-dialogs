@@ -1,11 +1,12 @@
 [package]
 name = "nsh-file-dialogs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "The system's save dialog and file manager for Native Shell apps in TSX"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/Fldicoahkiin/nsh-file-dialogs"
 keywords = ["nshm", "nsh", "dialog", "save", "reveal"]
 categories = ["filesystem", "gui"]
 include = ["/src/**", "/nsh.json", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
