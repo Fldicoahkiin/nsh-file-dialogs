@@ -107,10 +107,56 @@ fn too_long(len: usize) -> JsError {
     .with_code(TOO_LONG)
 }
 
+/// Whether other names share the file: replacing it would cut them loose.
+#[cfg(unix)]
+fn is_shared(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn is_shared(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Gives the new file the owner and mode of the one it replaces. False when
+/// the owner cannot be kept: only writing in place keeps it then.
+#[cfg(unix)]
+fn take_place_of(file: &std::fs::File, meta: &std::fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    if let Err(error) = fchown(file, Some(meta.uid()), Some(meta.gid())) {
+        return match error.kind() {
+            io::ErrorKind::PermissionDenied => Ok(false),
+            _ => Err(error),
+        };
+    }
+    // After the owner: a change of owner clears the set-id bits.
+    file.set_permissions(meta.permissions())?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn take_place_of(_file: &std::fs::File, _meta: &std::fs::Metadata) -> io::Result<bool> {
+    Ok(true)
+}
+
 /// Writes `bytes` to `path` so that a failure leaves what was there: a file
-/// beside it, flushed, then renamed over it. Where only the picked file may be
-/// written (the macOS sandbox, a Flatpak portal), it is written in place.
+/// beside it, flushed, then renamed over it, with the owner and mode of the
+/// file it replaces. A link, a file other names share, a file whose owner
+/// cannot be kept, and a place where only the picked file may be written (the
+/// macOS sandbox, a Flatpak portal) are written in place.
 pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if existing
+        .as_ref()
+        .is_some_and(|meta| meta.file_type().is_symlink() || is_shared(meta))
+    {
+        return std::fs::write(path, bytes);
+    }
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -120,21 +166,45 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let part = folder.join(format!(".{name}.{}-{stamp}.partial", std::process::id()));
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)
-    {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Replacing a file: no one else reads the new one before it has that file's mode.
+    #[cfg(unix)]
+    if existing.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&part) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             return std::fs::write(path, bytes);
         }
         Err(error) => return Err(error),
     };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let placed = match &existing {
+        Some(meta) => take_place_of(&file, meta),
+        None => Ok(true),
+    };
+    let written = placed.and_then(|placed| {
+        if placed {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        Ok(placed)
+    });
     drop(file);
-    match written.and_then(|()| std::fs::rename(&part, path)) {
-        Ok(()) => Ok(()),
+    let renamed = written.and_then(|placed| {
+        if placed {
+            std::fs::rename(&part, path)?;
+        }
+        Ok(placed)
+    });
+    match renamed {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = std::fs::remove_file(&part);
+            std::fs::write(path, bytes)
+        }
         Err(error) => {
             let _ = std::fs::remove_file(&part);
             Err(error)
@@ -311,6 +381,50 @@ mod tests {
         assert!(write_file(&path, b"new").is_err());
         assert_eq!(std::fs::read(path.join("inside")).unwrap(), b"kept");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder();
+        let path = dir.join("secret.json");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_other_names_is_written_through_them() {
+        let dir = folder();
+        let path = dir.join("report.json");
+        let other = dir.join("other-name.json");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::hard_link(&path, &other).unwrap();
+        write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_written_through_and_stays_a_link() {
+        let dir = folder();
+        let target = dir.join("target.json");
+        let link = dir.join("link.json");
+        std::fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_file(&link, b"new").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
     }
 
     #[test]

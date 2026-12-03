@@ -43,7 +43,7 @@ if (FileDialogs.available()) {
 
 ## Writing
 
-The dialog asks before a file is replaced. The file is written next to its place, flushed, then renamed over it, so a full disk or a crash leaves what was there. Where only the picked file may be written (the macOS App Sandbox, a Flatpak document portal), it is written in place. The write runs off the engine's thread.
+The dialog asks before a file is replaced. The file is written next to its place, flushed, then renamed over it, so a full disk or a crash leaves what was there. A replaced file keeps its owner and mode (on macOS and Linux), and the new contents are readable only by the user until it has them. A symbolic link, a file with other hard links, a file whose owner cannot be kept, and a place where only the picked file may be written (the macOS App Sandbox, a Flatpak document portal) are written in place. The write runs off the engine's thread.
 
 ## Errors
 
