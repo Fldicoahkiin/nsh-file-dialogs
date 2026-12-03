@@ -174,25 +174,28 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = match options.open(&part) {
+    let file = match options.open(&part) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             return std::fs::write(path, bytes);
         }
         Err(error) => return Err(error),
     };
-    let placed = match &existing {
-        Some(meta) => take_place_of(&file, meta),
-        None => Ok(true),
+    // The file is closed at the end of this block, before the rename: Windows renames no open file.
+    let written = {
+        let mut file = file;
+        let placed = match &existing {
+            Some(meta) => take_place_of(&file, meta),
+            None => Ok(true),
+        };
+        placed.and_then(|placed| {
+            if placed {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            Ok(placed)
+        })
     };
-    let written = placed.and_then(|placed| {
-        if placed {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-        }
-        Ok(placed)
-    });
-    drop(file);
     let renamed = written.and_then(|placed| {
         if placed {
             std::fs::rename(&part, path)?;
@@ -210,6 +213,20 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(error)
         }
     }
+}
+
+/// Writes off the engine's thread: a big file would hold the page still.
+#[cfg(not(target_arch = "wasm32"))]
+async fn write_off_thread(path: PathBuf, bytes: Vec<u8>) -> Result<io::Result<()>, JsError> {
+    blocking(move || write_file(&path, &bytes))
+        .await
+        .map_err(|error| JsError::Error(format!("FileDialogs.save: {error}")))
+}
+
+/// The web has no threads to write from, and no save dialog either: `save` stops before this.
+#[cfg(target_arch = "wasm32")]
+async fn write_off_thread(path: PathBuf, bytes: Vec<u8>) -> Result<io::Result<()>, JsError> {
+    Ok(write_file(&path, &bytes))
 }
 
 /// A failed write as the fs module reports one: its code, path and syscall.
@@ -288,11 +305,8 @@ impl FileDialogs {
             let Some(path) = picked else {
                 return Ok(None);
             };
-            // Off the engine's thread: a big file would hold the page still.
-            let target = path.clone();
-            blocking(move || write_file(&target, &bytes))
-                .await
-                .map_err(|error| JsError::Error(format!("FileDialogs.save: {error}")))?
+            write_off_thread(path.clone(), bytes)
+                .await?
                 .map_err(|error| write_failed(&path, &error))?;
             SAVED.with(|saved| saved.borrow_mut().insert(path.clone()));
             Ok::<_, JsError>(Some(path.to_string_lossy().into_owned()))
