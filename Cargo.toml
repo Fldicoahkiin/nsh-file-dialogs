@@ -1,6 +1,6 @@
 [package]
 name = "nsh-file-dialogs"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.88"
 description = "The system's save dialog and file manager for Native Shell apps in TSX"
@@ -12,4 +12,4 @@ categories = ["filesystem", "gui"]
 include = ["/src/**", "/nsh.json", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
-nsh-core = "0.7"
+nsh-core = ">=0.7, <0.9"
