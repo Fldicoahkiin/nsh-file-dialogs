@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nsh_core::element::{JsHost, JsIn, JsKind, JsOwned, PropError, TsTypes, codes, io_code};
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
+use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::prelude::*;
 
 /// The most one save writes: what a page holds in memory while the dialog is open.
@@ -282,7 +282,7 @@ impl FileDialogs {
             return Err(too_long(bytes.len()));
         }
         let options = options.unwrap_or_default();
-        let mut dialog = SaveDialog::new().file_name(name);
+        let mut dialog = FileDialog::new().file_name(name);
         if let Some(title) = options.title {
             dialog = dialog.title(title);
         }
@@ -296,7 +296,7 @@ impl FileDialogs {
             dialog = dialog.filter(FileFilter::new(filter.name, filter.extensions));
         }
         Ok(Later::new(async move {
-            let picked = pick_save_path(dialog).await.map_err(|error| {
+            let picked = dialog.save_file().await.map_err(|error| {
                 JsError::Error(format!(
                     "FileDialogs.save: the save dialog did not show: {error}"
                 ))
